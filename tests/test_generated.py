@@ -125,7 +125,7 @@ def _args(op):
 
 _GRANT = {"fn": lambda n: True}
 _APP = FastMCP("t")
-G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n))
+G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n), served=("read", "restricted_read", "write", "high_risk"))
 
 
 def _app(grant=lambda n: True):
