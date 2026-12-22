@@ -273,3 +273,21 @@ def _error_message(resp: httpx.Response, path: str) -> str:
             if not messages and isinstance(payload.get(key), str):
                 messages.append(payload[key])
     return f"{fallback}: {' - '.join(messages)[:500]}" if messages else fallback
+
+
+class GeneratedClient:
+    """Adapter for the spec-generated tools (tools/generated.py): one generic request.
+
+    Writes are never retried (the client only retries GET, and 429 which is refused before processing).
+    """
+
+    def __init__(self, client: UnitrendsClient) -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+        if not path.startswith("/"):
+            raise UnitrendsError(400, "Invalid path")
+        if path.startswith("/api/"):
+            path = path[len("/api"):]
+        return await self._client.request(method, path, params=params, body=json_body)
+
