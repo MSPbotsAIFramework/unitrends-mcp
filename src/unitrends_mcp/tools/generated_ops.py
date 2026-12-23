@@ -1,5 +1,11 @@
 """Generated from the vendor OpenAPI spec by t725 gen_tools.py. Do not edit by hand."""
 SPEC_VERSION = 'wiki-2026-12'
+# No live appliance has called these tools yet; their descriptions say so. Set to False once they have been tested.
+UNTESTED = True
+# Response keys never returned, at any depth: login and share credentials, passphrases and keys, tokens, CHAP and SNMP secrets.
+DROP_FIELDS = ('password', 'passwd', 'passphrase', 'new_passphrase', 'current_passphrase', 'secret', 'token', 'auth_token',
+               'authtoken', 'apikey', 'api_key', 'privatekey', 'private_key', 'community', 'forum_password', 'chap_password')
+DROP_PATTERN = r"pass(word|wd|phrase)|secret|token|community|(private|priv|auth|master|encryption|license|ssh)[_-]?key|psk|chap_?pw"
 OPS = [{'name': 'unitrends_delete_active_directory',
   'method': 'DELETE',
   'path': '/api/active-directory',

@@ -7,6 +7,7 @@ Write and high_risk tools additionally need confirm=true. Responses are trimmed.
 """
 import inspect
 import json
+import re
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote
 
@@ -15,12 +16,21 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import explicit
-from .generated_ops import OPS
 from . import generated_ops as _gops
+from .generated_ops import OPS
 
 # optional vendor-wide extra parameter on every tool, e.g. {"name": "organization_id", "kwarg": "organization_id", "desc": "..."};
 # passed to client.request(<kwarg>=value) when set.
 EXTRA_PARAM = getattr(_gops, "EXTRA_PARAM", None)
+# optional: response keys never returned (exact names, and a pattern that also covers the value of a {name, value} pair,
+# the way custom fields come back), and the tools no live account has called yet (True for all, or a set of names)
+DROP_FIELDS = frozenset(k.lower() for k in getattr(_gops, "DROP_FIELDS", ()))
+DROP_PATTERN = re.compile(getattr(_gops, "DROP_PATTERN", None) or r"(?!)", re.IGNORECASE)
+_PAIR_NAMES = ("name", "label", "fieldname", "field_name")
+_PAIR_VALUES = frozenset(("value", "display", "old_value", "new_value"))
+UNTESTED = getattr(_gops, "UNTESTED", False)
+# optional: kinds of JSON:API records never returned (singular, lower case), however the call brought them along
+DROP_TYPES = frozenset(getattr(_gops, "DROP_TYPES", ()))
 
 # Classes that are registered at all. The header that opens gated tools can be set by any caller (explicit.py), so it is
 # no protection for tools that change data or return secrets: those stay out until something stronger decides (T-725).
@@ -39,24 +49,128 @@ def error_envelope(code: str, message: str, retryable: bool = False, status: int
     return json.dumps({"error": err}, ensure_ascii=False)
 
 
-def slim(o: Any, depth: int = 0) -> Any:
-    """Drop empty values, cap long strings and lists so responses stay small."""
+_FREE_TEXT = re.compile(r"^(name|title|description|notes?|content|body|summary|subject|label|text|value|display)$|^(?!.*(type|kind|class|category|resource|asset|item)).*name$")
+_COUNT = re.compile(r"count|total", re.IGNORECASE)
+_KIND_KEYS = frozenset(("kind", "field_kind", "field_type", "fieldtype"))
+
+
+def _norm(v: str) -> str:
+    return re.sub(r"[\s_-]+", "", re.split(r"::|/", v.strip().rstrip("/"))[-1]).lower()
+
+
+def _is_kind(v: Any) -> bool:
+    """True when a value names a withheld kind: any case, singular or plural, spaces, hyphens or underscores."""
+    n = _norm(v) if isinstance(v, str) else ""
+    return bool(n) and n.removesuffix("s") in DROP_TYPES
+
+
+def _held(o: Any, refs: frozenset = frozenset()) -> bool:
+    """A record of a withheld kind (whatever key says so), or a link that names one."""
+    if not DROP_TYPES or not isinstance(o, dict):
+        return False
+    attrs = o.get("attributes")
+    if _norm(str(o.get("type") or "")).removesuffix("s") == "flexibleassetfield":  # a field definition, not an entry
+        return False
+    rels = o.get("relationships") if _norm(str(o.get("type") or "")).startswith("relateditem") else None
+    for rel in rels.values() if isinstance(rels, dict) else ():
+        t = rel.get("data") if isinstance(rel, dict) else None
+        if isinstance(t, dict) and _is_kind(t.get("type")):
+            return True
+    if refs and "attributes" not in o and (str(o.get("type")).lower(), str(o.get("id"))) in refs:
+        return True
+    for d in (o, attrs):
+        if isinstance(d, dict):
+            for k, v in d.items():
+                if _FREE_TEXT.match(re.sub(r"[\s-]+", "_", str(k)).lower()):
+                    continue
+                if _is_kind(v) or (isinstance(v, list) and any(_is_kind(x) for x in v)):
+                    return True
+                if isinstance(v, dict) and k != "attributes" and any(_is_kind(x) for x in v.values()):
+                    return True
+    return False
+
+
+def _refs(o: Any, out: set) -> set:
+    """(type, id) of every record of a withheld kind found anywhere, so references to it can go as well."""
+    if isinstance(o, dict):
+        if _held(o) and o.get("id") is not None and isinstance(o.get("type"), str):
+            out.add((o["type"].lower(), str(o["id"])))
+        for v in o.values():
+            _refs(v, out)
+    elif isinstance(o, list):
+        for v in o:
+            _refs(v, out)
+    return out
+
+
+# Custom asset fields come back as {name: value} without the field type, so a secret is recognised by its name.
+_SECRET_WORDS = frozenset(("pw", "pwd", "pass", "passwd", "passcode", "passphrase", "pin", "psk", "secret", "secrets", "token",
+                           "credential", "credentials", "cred", "creds", "otp", "totp", "mfa"))
+_KEY_PREFIX = frozenset(("ssh", "access", "wifi", "wpa", "wep", "wlan", "api", "private", "secret", "auth", "vpn", "license", "licence",
+                         "master", "shared", "signing", "recovery", "encryption", "security", "session", "activation", "product", "bitlocker"))
+_NOT_SECRET_KEY = frozenset(("primary", "foreign", "sort", "hot", "short", "shortcut", "partition", "composite", "natural"))
+_COMPACT = re.compile(r"(pw|pwd|passwd|psk)$|^(admin|user|device|sim|card|door|alarm|root)pin$|^(" + "|".join(sorted(_KEY_PREFIX)) + r")key$|snmpcommunity|passkey$|communitystring")
+
+
+def _secret_name(key: str) -> bool:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", key)
+    words = [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
+    if any(w in _SECRET_WORDS and not (w == "pin" and words[-1] in ("location", "count", "locations")) for w in words):
+        return True
+    if "community" in words and ("snmp" in words or len(words) == 1):
+        return True
+    if any(a in _KEY_PREFIX and b in ("key", "keys") for a, b in zip(words, words[1:])):
+        return True
+    if words and words[-1] in ("key", "keys") and (len(words) == 1 or not set(words[:-1]) & _NOT_SECRET_KEY):
+        return True
+    if words and words[-1] in ("file", "pair") and "key" in words[:-1] or words[:1] in (["keyfile"], ["keypair"]):
+        return True
+    if "combination" in words or "bearer" in words or ("snmp" in words and any(w.startswith(("v3", "auth", "priv")) or w in ("auth", "priv") for w in words)):
+        return True
+    if words and words[-1] in ("code", "codes") and set(words[:-1]) & {"security", "door", "alarm", "lockbox", "safe", "gate", "entry", "access", "unlock"}:
+        return True
+    if words and words[-1] in ("code", "codes") and words[0] in ("recovery", "backup", "2fa", "pairing", "unlock", "puk"):
+        return True
+    if "puk" in words or "community" in words and words[-1] in ("string", "name"):
+        return True
+    return len(words) == 1 and bool(_COMPACT.search(words[0]))
+
+
+def slim(o: Any, depth: int = 0, refs: frozenset = frozenset(), traits: bool = False) -> Any:
+    """Drop DROP_FIELDS and empty values, cap long strings and lists so responses stay small."""
+    if _held(o, refs):
+        return None
     if isinstance(o, dict):
         out = {}
+        lost = "data" in o and (_held(o["data"], refs) or (isinstance(o["data"], list) and any(_held(x, refs) for x in o["data"])))
+        hide = any(str(k).lower() in _PAIR_NAMES and isinstance(v, str)
+                   and (DROP_PATTERN.search(re.sub(r"[\s-]+", "_", v.strip())) or (traits and _secret_name(v)))
+                   for k, v in o.items())
+        hide = hide or any(str(k).lower().replace("-", "_") in _KIND_KEYS and _is_kind_password(v) for k, v in o.items())
         for k, v in o.items():
-            v = slim(v, depth + 1)
+            key = str(k).lower()
+            if key in DROP_FIELDS or DROP_PATTERN.search(key) or (hide and key in _PAIR_VALUES) or (traits and _secret_name(str(k))):
+                continue
+            if lost and key == "meta" and isinstance(v, dict):
+                v = {m: n for m, n in v.items() if not _COUNT.search(str(m))}  # a count would still tell what was there
+            v = slim(v, depth + 1, refs, traits or key == "traits")
             if v is None or v == "" or v == [] or v == {}:
                 continue
             out[k] = v
         return out
     if isinstance(o, list):
-        items = [slim(v, depth + 1) for v in o[:MAX_ITEMS]]
+        o = [v for v in o if not _held(v, refs)]
+        items = [slim(v, depth + 1, refs, traits) for v in o[:MAX_ITEMS]]
         if len(o) > MAX_ITEMS:
             items.append({"_truncated": f"{len(o) - MAX_ITEMS} more items omitted"})
         return items
     if isinstance(o, str) and len(o) > MAX_STR:
         return o[:MAX_STR] + "…"
     return o
+
+
+def _is_kind_password(v: Any) -> bool:
+    return isinstance(v, str) and _norm(v).removesuffix("s") == "password"
 
 
 def _deep(prefix: str, v: Any, out: dict) -> None:
@@ -74,7 +188,7 @@ def _deep(prefix: str, v: Any, out: dict) -> None:
 
 
 def render(data: Any) -> str:
-    text = json.dumps(slim(data), ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(slim(data, refs=frozenset(_refs(data, set()))), ensure_ascii=False, separators=(",", ":"))
     if len(text) > MAX_CHARS:
         text = json.dumps({"truncated": True, "partial": text[:MAX_CHARS]}, ensure_ascii=False)
     return text
@@ -105,10 +219,11 @@ def _ptype(p):
     return _PY.get(t, str)
 
 
-def _build_fn(op, client_factory, check_grant, guard=None):
+def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
     gated = True  # every generated tool is off by default (lead supplement 2026-12-22 11:45), reads included
     confirm_needed = op["cls"] in ("write", "high_risk")
-    is_write = confirm_needed or op["method"] != "GET"  # writes (incl. GET-typed writes) are never marked retryable
+    # writes (incl. GET-typed writes) are never marked retryable; a read may use POST (a query with a JSON body)
+    is_write = confirm_needed or (op["method"] != "GET" and op["cls"] not in ("read", "restricted_read"))
     sig = []
     for p in op["params"]:
         desc = p["desc"] or p["wire"]
@@ -209,20 +324,28 @@ def _build_fn(op, client_factory, check_grant, guard=None):
         except httpx.HTTPError:
             return error_envelope("upstream_error", "Network error calling the vendor API.", not is_write)
         except Exception as exc:  # vendor client errors carry status_code
+            if getattr(exc, "_code", None) and callable(getattr(exc, "to_envelope", None)):
+                return exc.to_envelope()  # vendor error with an explicit, actionable code (e.g. delegation not configured)
             st = getattr(exc, "status_code", None)
             if st is None:  # network error / timeout / any client failure without an HTTP status: envelope, never a bare ToolError
                 return error_envelope("upstream_error", "Network error calling the vendor API." + (" Could not confirm the change. Verify before retrying." if is_write else ""), not is_write)
             code = {400: "invalid_argument", 401: "unauthorized", 403: "unauthorized", 404: "not_found",
                     409: "conflict", 422: "invalid_argument", 429: "rate_limited"}.get(st, "upstream_error")
-            if getattr(exc, "_code", None) and callable(getattr(exc, "to_envelope", None)):
-                return exc.to_envelope()  # vendor error with an explicit, actionable code (e.g. delegation not configured)
             msg = str(exc)
-            if is_write:
-                msg = "Could not confirm the change. Verify before retrying."
-            return error_envelope(code, msg, (not is_write) and (st in (0, 429) or st >= 500), st)
+            refused = getattr(exc, "refused", None)  # the vendor said no, so nothing was changed; the client may know better than the status
+            refused = refused if isinstance(refused, bool) else 400 <= st < 500 and st != 408
+            if is_write and not refused:
+                if "may already have been carried out" not in msg:
+                    msg = "Could not confirm the change: it may already have been carried out. Check in the vendor system before retrying."
+            again = getattr(exc, "retryable", None)  # the client knows a refusal sent as a 500 from an outage
+            again = again if isinstance(again, bool) else st in (0, 429) or st >= 500
+            return error_envelope(code, msg, st == 429 or (again and not is_write), st)  # 429: not carried out, so it can be sent again
         if data is None:
-            return json.dumps({"ok": True})
-        return render(data)
+            if is_write:
+                return json.dumps({"ok": True})
+            return json.dumps({"empty": True, "note": "The vendor answered without any content."})
+        text = shape(op, kw, data) if shape is not None else None  # vendor-specific paging
+        return render(data) if text is None else text
 
     fn.__signature__ = inspect.Signature(sig, return_annotation=str)
     fn.__annotations__ = {q.name: q.annotation for q in sig} | {"return": str}  # fastmcp>=2 reads annotations, not __signature__
@@ -240,7 +363,7 @@ def _add_tool(mcp, fn, **kw):
         mcp.add_tool(Tool.from_function(fn, **kw))
 
 
-def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, served=SERVED):
+def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, shape=None, served=SERVED):
     for op in OPS:
         if op["name"] in existing:
             continue
@@ -254,9 +377,11 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, 
         meta = {"category": "generated", "tags": ["generated", op["cls"]], "requiresExplicitGrant": gated}
         note = {"read": "", "restricted_read": " [sensitive data]", "write": " [write: needs confirm=true]",
                 "high_risk": " [high risk: needs confirm=true]"}[op["cls"]]
+        if UNTESTED is True or (UNTESTED and op["name"] in UNTESTED):
+            note += " [not yet tested with a live account]"
         _add_tool(
             mcp,
-            _build_fn(op, client_factory, check_grant, guard),
+            _build_fn(op, client_factory, check_grant, guard, shape),
             name=op["name"],
             description=(op["summary"] or op["name"]) + f" ({op['method']} {op['path']})" + note,
             annotations=_ann(op),

@@ -85,6 +85,11 @@ def classify_status(status_code: int) -> tuple[str, bool]:
     return "upstream_error", True
 
 
+UNKNOWN_RESULT = ("Result unknown: the change may already have been carried out. "
+                  "Check in Unitrends first; do not run it again before that.")
+NOT_RUN = "Not carried out: Unitrends is rate limiting. Wait a moment, then send it again."
+
+
 class UnitrendsError(Exception):
     def __init__(self, status_code: int, message: str):
         self.status_code = status_code
@@ -180,8 +185,12 @@ class UnitrendsClient:
     async def post(self, path: str, body: Any, params: dict[str, Any] | None = None) -> Any:
         return await self.request("POST", path, params=params, body=body)
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
-        """Call ``{base}/api/{path}``; on 401 logs in again once and retries."""
+    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None,
+                      *, strict_write: bool = False) -> Any:
+        """Call ``{base}/api/{path}``; on 401 logs in again once and retries.
+
+        strict_write (generated tools that change data): a redirect or an empty answer is not a confirmation.
+        """
         if self.header_error:
             raise UnitrendsError(400, self.header_error)
         resp = await self._send(method, path, params, body, await self._auth_token())
@@ -189,7 +198,10 @@ class UnitrendsClient:
             resp = await self._send(method, path, params, body, await self._auth_token(renew=True))
         if resp.status_code >= 400:
             raise UnitrendsError(resp.status_code, _error_message(resp, path))
-        return _parse_body(resp)
+        data = _parse_body(resp)
+        if strict_write and (resp.status_code >= 300 or data is None):
+            raise UnitrendsError(resp.status_code if resp.status_code >= 300 else 502, UNKNOWN_RESULT)
+        return data
 
     async def _send(self, method: str, path: str, params: dict[str, Any] | None, body: Any, token: str) -> httpx.Response:
         url = f"{self.api_url}/{path.strip('/')}"
@@ -289,5 +301,15 @@ class GeneratedClient:
             raise UnitrendsError(400, "Invalid path")
         if path.startswith("/api/"):
             path = path[len("/api"):]
-        return await self._client.request(method, path, params=params, body=json_body)
+        write = method != "GET"
+        if write:
+            await self._client._auth_token()  # a failed login means nothing was sent, so it is not an unknown result
+        try:
+            return await self._client.request(method, path, params=params, body=json_body, strict_write=write)
+        except UnitrendsError as exc:
+            if write and exc.status_code == 429:
+                raise UnitrendsError(429, NOT_RUN) from exc
+            if write and (exc.status_code == 0 or exc.status_code >= 500) and exc.message != UNKNOWN_RESULT:
+                raise UnitrendsError(exc.status_code, UNKNOWN_RESULT) from exc
+            raise
 
