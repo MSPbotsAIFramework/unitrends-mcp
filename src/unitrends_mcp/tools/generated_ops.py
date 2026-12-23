@@ -5,7 +5,14 @@ UNTESTED = True
 # Response keys never returned, at any depth: login and share credentials, passphrases and keys, tokens, CHAP and SNMP secrets.
 DROP_FIELDS = ('password', 'passwd', 'passphrase', 'new_passphrase', 'current_passphrase', 'secret', 'token', 'auth_token',
                'authtoken', 'apikey', 'api_key', 'privatekey', 'private_key', 'community', 'forum_password', 'chap_password')
-DROP_PATTERN = r"pass(word|wd|phrase)|secret|token|community|(private|priv|auth|master|encryption|license|ssh)[_-]?key|psk|chap_?pw"
+DROP_PATTERN = (r"pass(word|wd|phrase)?($|[_-])|pass$|pwd|(^|[_-])pw($|[_-])|secret|token|community|credential$|"
+                r"(private|priv|auth|master|encryption|license|ssh|access|shared|enc|cipher|cloud|user|api|pre_?shared)[_-]?key|(^|[_-])key$|keyfile|key_file|key_value|passkey|psk|chap_?p")
+PAGING_PARAMS = (("skip", "max"), ("last", "count"), ("max", "page"), ("size", "page"), ("page_size", "page_number"), ("limit", "page"), ("limit", "offset"))
+# Tools whose answer shows secrets in plain text; every other tool withholds them.
+SECRET_TOOLS = {
+    'unitrends_get_snmpd': 'the SNMP community strings',
+    'unitrends_get_traps_destinations': 'the SNMP community of each trap destination',
+}
 OPS = [{'name': 'unitrends_delete_active_directory',
   'method': 'DELETE',
   'path': '/api/active-directory',
@@ -8536,3 +8543,52 @@ OPS = [{'name': 'unitrends_delete_active_directory',
               'desc': 'System (appliance) id; omit for the appliance the call is sent to / all managed systems'}],
   'body': None,
   'oid': 'get_virtual_clients_id_state'}]
+
+
+def _effects() -> dict:
+    """What each change tool does and whether it can be undone (shown in its description)."""
+    special = {
+        "post_restore_full": "Changes: starts a restore that overwrites data on the target. Not undoable.",
+        "post_restore_archive_full": "Changes: starts a restore of archived backups that overwrites data on the target. Not undoable.",
+        "post_restore_archive_files": "Changes: starts a file restore from archives; existing files at the target may be overwritten. Not undoable.",
+        "post_restore_instant": "Changes: starts an instant recovery (a recovered VM is created). Can be removed afterwards.",
+        "post_restore_multiple": "Changes: starts a restore of several backups that overwrites data on the target. Not undoable.",
+        "post_restore_rollback": "Changes: rolls back a restore. Not undoable.",
+        "post_restore_files": "Changes: prepares a backup for file-level recovery (mounts it). Can be released by finishing the recovery.",
+        "post_commands": "Changes: runs a predefined command on the appliance; the effect depends on the command and may not be undoable.",
+        "post_updates": "Changes: starts the software update of the appliance(s); the appliance may restart. Not undoable.",
+        "post_logout": "Changes: ends the login session used for the call; the next call logs in again.",
+        "post_retention": "Changes: applies GFS retention, which may delete backups that are past retention. Deleted backups cannot be recovered.",
+        "post_retention_strategy": "Changes: sets the retention strategy of the system. The previous strategy is not kept.",
+        "post_drtest_send": "Changes: sends a DR test request to Unitrends CloudOps. Cannot be recalled.",
+        "post_feedback": "Changes: sends a feedback message to Unitrends. Cannot be recalled.",
+        "post_encryption_passphrase": "Changes: sets the encryption passphrase for the first time. The passphrase is not returned.",
+        "post_encryption_keys": "Changes: saves the encryption master key file to the appliance's share.",
+        "post_backups_certify": "Changes: sets the certify status of backups. Set it back to undo.",
+        "post_replication_source": "Changes: accepts or rejects a pending replication request on this system.",
+        "post_systems_make_target": "Changes: makes the local system able to be a backup copy target.",
+    }
+    out = {}
+    for o in OPS:
+        if o["cls"] not in ("write", "high_risk"):
+            continue
+        n, m = o["name"], o["method"]
+        key = n.removeprefix("unitrends_")
+        if key in special:
+            out[n] = special[key]
+        elif m == "DELETE":
+            out[n] = "Changes: deletes the record or setting. It cannot be undone; recreate it if needed."
+        elif m == "PUT":
+            out[n] = "Changes: overwrites the fields sent; the previous values are not kept. Send the old values again to undo."
+        elif m == "POST" and key.startswith("post_reports"):
+            out[n] = "Changes: schedules or sends a report by email. Sent email cannot be recalled; a schedule can be deleted."
+        elif m == "POST" and o["summary"].lower().startswith(("returns", "retrieves", "search", "lists")):
+            out[n] = "Query sent with POST; it does not change data."
+        elif m == "POST":
+            out[n] = "Changes: creates or starts the item described. A created record can usually be deleted afterwards."
+        else:
+            out[n] = "Changes data on the appliance."
+    return out
+
+
+EFFECTS = _effects()

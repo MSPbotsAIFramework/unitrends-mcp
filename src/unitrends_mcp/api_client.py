@@ -97,6 +97,10 @@ class UnitrendsError(Exception):
         super().__init__(f"Unitrends API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
+        if self.message == UNKNOWN_RESULT:
+            return error_envelope("upstream_error", self.message, False)
+        if self.message == NOT_RUN:
+            return error_envelope("rate_limited", self.message, True)
         code, retryable = classify_status(self.status_code)
         return error_envelope(code, self.message, retryable)
 
@@ -199,7 +203,7 @@ class UnitrendsClient:
         if resp.status_code >= 400:
             raise UnitrendsError(resp.status_code, _error_message(resp, path))
         data = _parse_body(resp)
-        if strict_write and (resp.status_code >= 300 or data is None):
+        if strict_write and (resp.status_code >= 300 or data is None or (isinstance(data, dict) and set(data) == {"raw_response"})):
             raise UnitrendsError(resp.status_code if resp.status_code >= 300 else 502, UNKNOWN_RESULT)
         return data
 
@@ -227,9 +231,8 @@ class UnitrendsClient:
                 method, path, status, (time.monotonic() - t0) * 1000, attempt,
             )
 
-            # 429 is refused before processing, so any method may retry it; other
-            # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            # only reads are retried; a write is sent exactly once
+            retryable = (status == 429 and method == "GET") or (method == "GET" and (status == 0 or status >= 500))
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -309,7 +312,7 @@ class GeneratedClient:
         except UnitrendsError as exc:
             if write and exc.status_code == 429:
                 raise UnitrendsError(429, NOT_RUN) from exc
-            if write and (exc.status_code == 0 or exc.status_code >= 500) and exc.message != UNKNOWN_RESULT:
+            if write and (exc.status_code in (0, 408) or exc.status_code >= 500) and exc.message != UNKNOWN_RESULT:
                 raise UnitrendsError(exc.status_code, UNKNOWN_RESULT) from exc
             raise
 

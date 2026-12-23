@@ -109,7 +109,7 @@ def test_listed_only_with_the_header(rpc, before):
     opened = tools(rpc("tools/list", headers=OPEN))
     assert plain == before  # without the header: exactly the tools there were before, listed identically
     new = set(opened) - set(plain)
-    assert new == set(_served("read")) and new
+    assert new == {o["name"] for o in OPS} and new
     assert all(opened[n]["_meta"][explicit.MARK] is True for n in new)
     assert {n: opened[n] for n in plain} == plain
     assert set(tools(rpc("tools/list"))) == set(plain)
@@ -129,14 +129,16 @@ def test_a_new_tool_runs_with_the_header(rpc):
     assert len(_vendor_requests(rpc)) == 1
 
 
-@pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
-def test_the_header_does_not_open_writes_or_restricted_reads(rpc, cls):
-    names = _served(cls)
-    if not names:
-        pytest.skip(f"no {cls} operations in this vendor")
-    assert not set(names) & set(tools(rpc("tools/list", headers=OPEN)))
-    for name in names:
-        assert rpc("tools/call", {"name": name, "arguments": {"confirm": True}}, OPEN)["isError"]
+@pytest.mark.parametrize("cls", ["read", "restricted_read", "write", "high_risk"])
+def test_every_class_is_listed_with_the_header_only(rpc, cls):
+    names = set(_served(cls))
+    assert names
+    assert not names & set(tools(rpc("tools/list")))
+    opened = tools(rpc("tools/list", headers=OPEN))
+    assert names <= set(opened)
+    assert all("confirm" not in opened[n]["inputSchema"].get("properties", {}) for n in names)
+    for name in sorted(names)[:3]:
+        assert rpc("tools/call", {"name": name, "arguments": {}})["isError"]  # no header: unknown tool
     assert not rpc.sent
 
 

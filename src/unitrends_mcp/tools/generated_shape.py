@@ -29,7 +29,7 @@ def _long(o: Any) -> bool:
 def shape(op: dict, kw: dict, data: Any) -> str | None:
     if op["method"] != "GET" or not isinstance(data, (dict, list)):
         return None
-    out = json.loads(G.render(data))
+    out = json.loads(G.render(data, strict=op["name"] not in G.SECRET_TOOLS))
     cut = (isinstance(out, dict) and out.get("truncated") is True and "partial" in out) or _long(data)
     if not cut:
         return None
