@@ -18,7 +18,7 @@ from typing import Annotated, Any
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from ..api_client import UnitrendsClient, UnitrendsError
+from ..api_client import GeneratedClient, UnitrendsClient, UnitrendsError
 from ._common import (
     READ_ONLY,
     RESTORE,
@@ -115,7 +115,7 @@ def register(mcp: FastMCP, client_factory: ClientFactory) -> None:
                     "target": {"directory": path} if path else None,
                 }
             )
-            payload = await client.post("restore/full", body, {"sid": sid})
+            payload = await GeneratedClient(client).request("POST", "/restore/full", params={"sid": sid}, json_body=body)
             ids = result_ids(payload)
             return compact(
                 {

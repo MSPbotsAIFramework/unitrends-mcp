@@ -85,6 +85,11 @@ def classify_status(status_code: int) -> tuple[str, bool]:
     return "upstream_error", True
 
 
+UNKNOWN_RESULT = ("Result unknown: the change may already have been carried out. "
+                  "Check in Unitrends first; do not run it again before that.")
+NOT_RUN = "Not carried out: Unitrends is rate limiting. Wait a moment, then send it again."
+
+
 class UnitrendsError(Exception):
     def __init__(self, status_code: int, message: str):
         self.status_code = status_code
@@ -92,6 +97,10 @@ class UnitrendsError(Exception):
         super().__init__(f"Unitrends API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
+        if self.message == UNKNOWN_RESULT:
+            return error_envelope("upstream_error", self.message, False)
+        if self.message == NOT_RUN:
+            return error_envelope("rate_limited", self.message, True)
         code, retryable = classify_status(self.status_code)
         return error_envelope(code, self.message, retryable)
 
@@ -180,8 +189,12 @@ class UnitrendsClient:
     async def post(self, path: str, body: Any, params: dict[str, Any] | None = None) -> Any:
         return await self.request("POST", path, params=params, body=body)
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
-        """Call ``{base}/api/{path}``; on 401 logs in again once and retries."""
+    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None,
+                      *, strict_write: bool = False) -> Any:
+        """Call ``{base}/api/{path}``; on 401 logs in again once and retries.
+
+        strict_write (generated tools that change data): a redirect or an empty answer is not a confirmation.
+        """
         if self.header_error:
             raise UnitrendsError(400, self.header_error)
         resp = await self._send(method, path, params, body, await self._auth_token())
@@ -189,7 +202,10 @@ class UnitrendsClient:
             resp = await self._send(method, path, params, body, await self._auth_token(renew=True))
         if resp.status_code >= 400:
             raise UnitrendsError(resp.status_code, _error_message(resp, path))
-        return _parse_body(resp)
+        data = _parse_body(resp)
+        if strict_write and (resp.status_code >= 300 or data is None or (isinstance(data, dict) and set(data) == {"raw_response"})):
+            raise UnitrendsError(resp.status_code if resp.status_code >= 300 else 502, UNKNOWN_RESULT)
+        return data
 
     async def _send(self, method: str, path: str, params: dict[str, Any] | None, body: Any, token: str) -> httpx.Response:
         url = f"{self.api_url}/{path.strip('/')}"
@@ -215,9 +231,8 @@ class UnitrendsClient:
                 method, path, status, (time.monotonic() - t0) * 1000, attempt,
             )
 
-            # 429 is refused before processing, so any method may retry it; other
-            # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            # only reads are retried; a write is sent exactly once
+            retryable = (status == 429 and method == "GET") or (method == "GET" and (status == 0 or status >= 500))
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -273,3 +288,31 @@ def _error_message(resp: httpx.Response, path: str) -> str:
             if not messages and isinstance(payload.get(key), str):
                 messages.append(payload[key])
     return f"{fallback}: {' - '.join(messages)[:500]}" if messages else fallback
+
+
+class GeneratedClient:
+    """Adapter for the spec-generated tools (tools/generated.py): one generic request.
+
+    Writes are never retried (the client only retries GET, and 429 which is refused before processing).
+    """
+
+    def __init__(self, client: UnitrendsClient) -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+        if not path.startswith("/"):
+            raise UnitrendsError(400, "Invalid path")
+        if path.startswith("/api/"):
+            path = path[len("/api"):]
+        write = method != "GET"
+        if write:
+            await self._client._auth_token()  # a failed login means nothing was sent, so it is not an unknown result
+        try:
+            return await self._client.request(method, path, params=params, body=json_body, strict_write=write)
+        except UnitrendsError as exc:
+            if write and exc.status_code == 429:
+                raise UnitrendsError(429, NOT_RUN) from exc
+            if write and (exc.status_code in (0, 408) or exc.status_code >= 500) and exc.message != UNKNOWN_RESULT:
+                raise UnitrendsError(exc.status_code, UNKNOWN_RESULT) from exc
+            raise
+
